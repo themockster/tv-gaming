@@ -1611,9 +1611,10 @@ class TvMode
 }
 
 // ---------------------------------------------------------------- Countdown
+// Asks before starting. A TV can drop and come back on its own, so no answer means no.
 class CountdownForm : Form
 {
-    int left = 10;
+    int left = 30;
     readonly Label text = new Label();
     readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer();
 
@@ -1629,15 +1630,15 @@ class CountdownForm : Form
         Button go = Theme.Button(L.T("Play now", "Jouer maintenant"), true); go.SetBounds(20, 84, 165, 38); go.DialogResult = DialogResult.OK;
         Button no = Theme.Button(L.T("Not now", "Pas maintenant"), false); no.SetBounds(195, 84, 165, 38); no.DialogResult = DialogResult.Cancel;
         Controls.AddRange(new Control[] { text, go, no });
-        CancelButton = no;
+        CancelButton = no; ActiveControl = no; // a key pressed by accident must not start anything
         ResumeLayout(false);
         Tick();
         timer.Interval = 1000;
-        timer.Tick += delegate { left--; if (left <= 0) DialogResult = DialogResult.OK; else Tick(); };
+        timer.Tick += delegate { left--; if (left <= 0) DialogResult = DialogResult.Cancel; else Tick(); };
         timer.Start();
         FormClosed += delegate { timer.Dispose(); };
     }
-    void Tick() { text.Text = L.T("TV detected.\nBig Picture starts in ", "Télé détectée.\nBig Picture démarre dans ") + left + " s…"; }
+    void Tick() { text.Text = L.T("TV detected. Play on the TV?\nThis closes in ", "Télé détectée. Jouer sur la télé ?\nCette question se ferme dans ") + left + " s"; }
 }
 
 // Covers the TV while going back: hides the menu Steam opens with the Menu button.
@@ -1725,6 +1726,7 @@ class MainForm : Form
 
     readonly TvMode mode = new TvMode();
     readonly CurtainForm curtain = new CurtainForm();
+    CountdownForm question;
     readonly NotifyIcon tray = new NotifyIcon();
     readonly Label tvState = new Label(), status = new Label(), tvLabel = new Label(), langLabel = new Label(), help = new Label();
     public readonly ComboBox language = new ComboBox();
@@ -1781,7 +1783,7 @@ class MainForm : Form
         tvOnly.Checked = Store.TvOnly; hz.Checked = Store.Hz120; pad.Checked = Store.Pad; auto.Checked = Store.AutoTv; startup.Checked = Store.Auto; games.Checked = Store.Games; language.SelectedIndex = L.French ? 1 : 0;
         loading = false;
 
-        action.Click += delegate { Toggle(); };
+        action.Click += delegate { Toggle("window"); };
         language.SelectedIndexChanged += delegate
         {
             if (loading) return;
@@ -1805,7 +1807,7 @@ class MainForm : Form
             Store.Tv = (string)tvList.SelectedItem; Store.Save(); RefreshTv(false);
         };
 
-        trayAction.Click += delegate { Toggle(); };
+        trayAction.Click += delegate { Toggle("tray icon"); };
         ToolStripMenuItem open = trayOpen; open.Click += delegate { Reveal(); };
         ToolStripMenuItem quit = trayQuit; quit.Click += delegate { Quit(); };
         ContextMenuStrip menu = new ContextMenuStrip();
@@ -1827,7 +1829,7 @@ class MainForm : Form
         if (!Pad.Listen(force)) Store.Log("Direct controller reading refused.");
         Pad.Watch(delegate { return !mode.Busy; }, delegate { return mode.On; },
             delegate(bool show) { Ui(delegate { if (show && mode.On && !mode.Busy) curtain.Cover(Displays.BoundsOf(Store.Tv)); else if (!show) curtain.Lift(); }); },
-            delegate { Ui(delegate { if (!mode.Busy) { Store.Log(mode.On ? "Back to the desktop from the controller." : "Started from the controller."); Toggle(); } }); });
+            delegate { Ui(delegate { Toggle("controller"); }); });
         watch.Interval = 3000;
         watch.Tick += delegate { if (!mode.On && !mode.Busy && GameProfiles.Pending()) GameProfiles.ToMonitor(); };
         watch.Tick += delegate
@@ -1895,7 +1897,7 @@ class MainForm : Form
         tvOnly.Text = L.T("Turn off the monitor while playing", "Éteindre le moniteur pendant le jeu");
         hz.Text = L.T("120 Hz (if the TV supports it)", "120 Hz (si la télé le permet)");
         pad.Text = L.T("Start with the controller (hold View + Menu 2 s)", "Lancer à la manette (tenir Affichage + Menu 2 s)");
-        auto.Text = L.T("Start when the TV turns on", "Lancer quand la télé s'allume");
+        auto.Text = L.T("Ask to start when the TV turns on", "Proposer de lancer quand la télé s'allume");
         startup.Text = L.T("Start with Windows", "Démarrer avec Windows");
         games.Text = L.T("Set the resolution of listed games", "Régler la résolution des jeux listés");
         gameList.Text = L.T("Edit list…", "Modifier…");
@@ -1944,19 +1946,28 @@ class MainForm : Form
             asking = true;
             try
             {
-                using (CountdownForm f = new CountdownForm())
-                    if (f.ShowDialog() == DialogResult.OK) StartTv();
+                Store.Log("TV detected: asking whether to start.");
+                using (question = new CountdownForm())
+                {
+                    bool yes = question.ShowDialog() == DialogResult.OK && !mode.On && !mode.Busy;
+                    Store.Log(yes ? "Started from the question." : "Question closed without starting.");
+                    if (yes) StartTv();
+                }
             }
-            finally { asking = false; }
+            finally { asking = false; question = null; }
         }
     }
 
     void StartTv() { mode.Start(Store.Tv, Store.TvOnly); }
 
-    void Toggle()
+    // The log says what triggered every switch.
+    void Toggle(string from)
     {
+        if (mode.Busy) return;
+        Store.Log((mode.On ? "Back to the desktop from the " : "Start asked from the ") + from + ".");
+        if (question != null) question.DialogResult = DialogResult.Cancel;
         if (mode.On) mode.Stop();
-        else if (!mode.Busy) { RefreshTv(false); if (tvPresent) StartTv(); else Reveal(); }
+        else { RefreshTv(false); if (tvPresent) StartTv(); else Reveal(); }
     }
 
     void Reveal() { allowShow = true; Show(); WindowState = FormWindowState.Normal; Activate(); }
@@ -1994,7 +2005,7 @@ class MainForm : Form
 
     protected override void WndProc(ref Message m)
     {
-        if (m.Msg == 0x312) Toggle();                                        // WM_HOTKEY
+        if (m.Msg == 0x312) Toggle("hotkey");                                        // WM_HOTKEY
         else if (m.Msg == 0xFF) { try { Pad.OnRaw(m.LParam); } catch (Exception e) { Store.Log("Controller: " + e.Message); } } // WM_INPUT
         else if (m.Msg == 0x7E || m.Msg == 0x219) { debounce.Stop(); debounce.Start(); } // screen / device changed
         else if (m.Msg == 0x218 && (int)m.WParam == 0x8013) OnDisplayPower(Marshal.ReadInt32(m.LParam, 20)); // WM_POWERBROADCAST

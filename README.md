@@ -47,7 +47,8 @@ Closing the window keeps the program in the notification area. To stop it, right
 
 - **Turn off the monitor while playing**: on by default. When off, the monitor stays on next to the TV.
 - **120 Hz**: you confirm the picture the first time. Without an answer it goes back to 60 Hz.
-- **Start with the controller**, **Start when the TV turns on**, **Start with Windows**
+- **Start with the controller**, **Start with Windows**
+- **Ask to start when the TV turns on**: a question appears for 30 seconds. Without an answer, nothing starts.
 - **Set the resolution of listed games**: some games keep the resolution of the monitor. For the games in `games.ini`, the program writes the resolution of the TV in their settings, then puts the original values back. A backup is made first. This only works with Unreal Engine games that have a `GameUserSettings.ini` file. Use **Edit list...** to add yours.
 
 ## What it changes on your PC
