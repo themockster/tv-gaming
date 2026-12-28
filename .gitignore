@@ -1,0 +1,22 @@
+# Built by build.ps1
+*.exe
+*.old
+icon.ico
+app.manifest
+
+# Personal data of a portable install
+settings.ini
+session.tmp
+monitor-layout.txt
+monitor-sound.txt
+log.txt
+games.ini
+games/
+check.txt
+*.png
+
+# Same files, names used by the first versions
+reglages.ini
+moniteur-*.txt
+journal.txt
+jeux/
