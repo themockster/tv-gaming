@@ -770,6 +770,8 @@ static class Store
     public static string Tv = "";
     public static bool TvOnly = true, Games = true;
     public static bool Hz120, Hz120Ok, Pad = true, AutoTv;
+    static long combo = (long)global::Pad.Default;
+    public static ulong Combo { get { return (ulong)Interlocked.Read(ref combo); } set { Interlocked.Exchange(ref combo, (long)value); } }
     // True from the moment the TV becomes the main screen until the monitors are restored with the TV connected:
     // otherwise Windows brings the TV layout back at the next wake-up.
     public static bool Dirty;
@@ -787,6 +789,8 @@ static class Store
             if (k == "tv" || k == "tele") Tv = v;
             if (k == "language" || k == "langue") L.French = v == "fr";
             if (k == "tv_only" || k == "eteindre_moniteur") TvOnly = v == "1";
+            ulong c;
+            if (k == "combination" && ulong.TryParse(v, out c) && global::Pad.Count(c) >= 2) Combo = c;
             if (k == "games") Games = v == "1";
             if (k == "hz120") Hz120 = v == "1";
             if (k == "hz120_confirmed" || k == "hz120_confirme") Hz120Ok = v == "1";
@@ -804,7 +808,7 @@ static class Store
             File.WriteAllLines(SettingsFile, new string[] { "language=" + (L.French ? "fr" : "en"), "tv=" + Tv, "tv_only=" + (TvOnly ? "1" : "0"),
                 "hz120=" + (Hz120 ? "1" : "0"), "hz120_confirmed=" + (Hz120Ok ? "1" : "0"),
                 "controller=" + (Pad ? "1" : "0"), "start_with_tv=" + (AutoTv ? "1" : "0"),
-                "games=" + (Games ? "1" : "0"), "restore_pending=" + (Dirty ? "1" : "0"),
+                "combination=" + Combo, "games=" + (Games ? "1" : "0"), "restore_pending=" + (Dirty ? "1" : "0"),
                 "original_scale=" + OldScale, "original_scale_tv=" + OldScaleTv, "original_gamebar=" + OldGameBar });
     }
 
@@ -1056,51 +1060,143 @@ static class Keyboard
     }
 }
 
-// ---------------------------------------------------------------- Xbox controller
+// ---------------------------------------------------------------- Controllers
+// Every controller is reduced to the same buttons, one bit each: A B X Y LB RB View Menu L3 R3,
+// then "button 1", "button 2"... for the ones whose layout is unknown.
 static class Pad
 {
     [StructLayout(LayoutKind.Sequential)] struct State { public uint Packet; public ushort Buttons; public byte L, R; public short LX, LY, RX, RY; }
     [StructLayout(LayoutKind.Sequential)] struct Rumble { public ushort Low, High; }
     [DllImport("xinput1_4.dll")] static extern int XInputGetState(int i, out State s);
     [DllImport("xinput1_4.dll")] static extern int XInputSetState(int i, ref Rumble r);
-    public const int Combo = 0x30, A = 0x1000; // View + Menu
+    public const ulong A = 1, Default = 0xC0; // View + Menu
+    const int Numbered = 10;                  // bit of "button 1"
+    static readonly string[] english = { "A", "B", "X", "Y", "LB", "RB", "View", "Menu", "L3", "R3" };
+    static readonly int[] xinputBits = { 0x1000, 0x2000, 0x4000, 0x8000, 0x100, 0x200, 0x20, 0x10, 0x40, 0x80 };
+    // Bit of each HID button, from button 1. -1 = not used here (triggers, Home...).
+    static readonly int[] xboxOrder = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9 };
+    static readonly int[] sonyOrder = { 2, 0, 1, 3, 4, 5, -1, -1, 6, 7, 8, 9 };
+    static readonly int[] switchOrder = { 1, 0, 3, 2, 4, 5, -1, -1, 6, 7, 8, 9 };
+    public enum Kind { Other, Xbox, Sony, SwitchPro }
+
+    public static int Count(ulong m) { int n = 0; for (; m != 0; m &= m - 1) n++; return n; }
+    public static string Name(ulong m, bool french)
+    {
+        List<string> l = new List<string>();
+        for (int i = 0; i < 64; i++)
+            if ((m >> i & 1) != 0) l.Add(i >= Numbered ? (french ? "bouton " : "button ") + (i - Numbered + 1) : french && i == 6 ? "Affichage" : english[i]);
+        return string.Join(" + ", l.ToArray());
+    }
+
+    static readonly object gate = new object();
     static readonly bool[] connected = new bool[4];
     static DateTime nextScan;
 
     // Looking for a missing controller is slow: only every 2 seconds.
-    static int Buttons(out int index)
+    static ulong Buttons(ulong combo, out int index)
     {
-        bool scan = DateTime.Now >= nextScan;
-        if (scan) nextScan = DateTime.Now.AddSeconds(2);
-        int all = 0; index = -1;
-        for (int i = 0; i < 4; i++)
+        ulong most = 0; index = -1;
+        lock (gate)
         {
-            if (!connected[i] && !scan) continue;
-            State s;
-            connected[i] = XInputGetState(i, out s) == 0;
-            if (!connected[i]) continue;
-            all |= s.Buttons;
-            if (s.Packet != packets[i]) { packets[i] = s.Packet; XChanges++; }
-            if ((s.Buttons & Combo) == Combo) index = i;
+            bool scan = DateTime.Now >= nextScan;
+            if (scan) nextScan = DateTime.Now.AddSeconds(2);
+            for (int i = 0; i < 4; i++)
+            {
+                if (!connected[i] && !scan) continue;
+                State s;
+                connected[i] = XInputGetState(i, out s) == 0;
+                if (!connected[i]) continue;
+                if (s.Packet != packets[i]) { packets[i] = s.Packet; XChanges++; }
+                ulong m = 0;
+                for (int b = 0; b < xinputBits.Length; b++) if ((s.Buttons & xinputBits[b]) != 0) m |= 1UL << b;
+                if (Count(m) > Count(most)) most = m;
+                if ((m & combo) == combo) index = i;
+            }
         }
-        return all;
+        return most;
     }
+
+    static bool RawHas(ulong combo)
+    {
+        lock (gate) foreach (ulong m in down.Values) if ((m & combo) == combo) return true;
+        return false;
+    }
+
+    // What is pressed right now, on the controller with the most buttons down.
+    public static ulong Held()
+    {
+        int i; ulong most = Buttons(Default, out i);
+        lock (gate) foreach (ulong m in down.Values) if (Count(m) > Count(most)) most = m;
+        return most;
+    }
+
     // ---- Direct reading from Windows (Raw Input): works even when Steam grabs the controller.
     [StructLayout(LayoutKind.Sequential)] struct RawDevice { public ushort Page, Usage; public uint Flags; public IntPtr Window; }
     [DllImport("user32.dll", SetLastError = true)] static extern bool RegisterRawInputDevices([In] RawDevice[] d, uint n, uint size);
     [DllImport("user32.dll")] static extern uint GetRawInputData(IntPtr h, uint cmd, byte[] data, ref uint size, uint header);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern uint GetRawInputDeviceInfoW(IntPtr h, uint cmd, byte[] data, ref uint size);
     [DllImport("hid.dll")] static extern int HidP_GetUsages(int type, ushort page, ushort link, [Out] ushort[] usages, ref uint n, byte[] prep, byte[] report, uint len);
-    static readonly Dictionary<IntPtr, byte[]> known = new Dictionary<IntPtr, byte[]>();
-    static readonly Dictionary<IntPtr, bool> down = new Dictionary<IntPtr, bool>();
-    static volatile bool rawCombo;
+    class Device { public byte[] Prep; public Kind Kind; }
+    static readonly Dictionary<IntPtr, Device> known = new Dictionary<IntPtr, Device>();
+    static readonly Dictionary<IntPtr, ulong> down = new Dictionary<IntPtr, ulong>();
+    public static volatile bool Choosing; // the combination is being chosen: it must not start anything
     public static volatile int RawReports, XChanges; // for the log: what each reading receives
     static readonly uint[] packets = new uint[4];
 
     public static bool Listen(IntPtr window)
     {
-        RawDevice d = new RawDevice { Page = 1, Usage = 5, Flags = 0x100, Window = window }; // controllers, even in the background
-        return RegisterRawInputDevices(new RawDevice[] { d }, 1, (uint)Marshal.SizeOf(typeof(RawDevice)));
+        // Joysticks (4) and gamepads (5), even in the background, with a message when one leaves.
+        RawDevice[] d = new RawDevice[2];
+        for (int i = 0; i < 2; i++) d[i] = new RawDevice { Page = 1, Usage = (ushort)(4 + i), Flags = 0x100 | 0x2000, Window = window };
+        return RegisterRawInputDevices(d, 2, (uint)Marshal.SizeOf(typeof(RawDevice)));
+    }
+
+    // A controller that disconnects with buttons down never reports their release.
+    public static void OnDeviceChange(IntPtr what, IntPtr dev) { if ((int)what == 2) lock (gate) { known.Remove(dev); down.Remove(dev); } }
+
+    public static Kind KindOf(int vendor, int product, bool xbox)
+    {
+        if (xbox) return Kind.Xbox;
+        if (vendor == 0x054C && Array.IndexOf(new int[] { 0x05C4, 0x09CC, 0x0BA0, 0x0CE6, 0x0DF2 }, product) >= 0) return Kind.Sony;
+        return vendor == 0x057E && product == 0x2009 ? Kind.SwitchPro : Kind.Other;
+    }
+
+    static ulong Pick(int bits, params int[] pairs) // pairs: bit in the report, button
+    {
+        ulong m = 0;
+        for (int i = 0; i < pairs.Length; i += 2) if ((bits & pairs[i]) != 0) m |= 1UL << pairs[i + 1];
+        return m;
+    }
+
+    // Reports that Steam or a console driver switches the controller to. Windows cannot name their buttons:
+    // same offsets as the Linux drivers hid-playstation and hid-nintendo.
+    public static bool Special(Kind kind, byte[] r, out ulong m)
+    {
+        m = 0;
+        int at = kind != Kind.Sony ? -1 : r[0] == 0x31 ? 9 : r[0] == 0x11 ? 7 : -1; // DualSense, DualShock 4, over Bluetooth
+        if (at > 0 && r.Length > at + 1)
+        {
+            m = Pick(r[at], 0x10, 2, 0x20, 0, 0x40, 1, 0x80, 3) | Pick(r[at + 1], 1, 4, 2, 5, 0x10, 6, 0x20, 7, 0x40, 8, 0x80, 9);
+            return true;
+        }
+        if (kind == Kind.SwitchPro && r[0] == 0x30 && r.Length > 5)
+        {
+            m = Pick(r[3], 1, 3, 2, 2, 4, 1, 8, 0, 0x40, 5) | Pick(r[4], 1, 6, 2, 7, 4, 9, 8, 8) | Pick(r[5], 0x40, 4);
+            return true;
+        }
+        return false;
+    }
+
+    public static ulong FromUsages(Kind kind, ushort[] usages, int n)
+    {
+        int[] order = kind == Kind.Xbox ? xboxOrder : kind == Kind.Sony ? sonyOrder : kind == Kind.SwitchPro ? switchOrder : null;
+        ulong m = 0;
+        for (int i = 0; i < n; i++)
+        {
+            int b = usages[i] - 1, bit = order == null ? Numbered + b : b >= 0 && b < order.Length ? order[b] : -1;
+            if (b >= 0 && bit >= 0 && bit < 64) m |= 1UL << bit;
+        }
+        return m;
     }
 
     static byte[] DeviceInfo(IntPtr h, uint cmd, int unit)
@@ -1120,33 +1216,41 @@ static class Pad
         byte[] b = new byte[size];
         if (GetRawInputData(l, 0x10000003, b, ref size, header) != size || BitConverter.ToInt32(b, 0) != 2) return;
         IntPtr dev = new IntPtr(BitConverter.ToInt64(b, 8));
-        byte[] prep;
-        if (!known.TryGetValue(dev, out prep))
+        Device d;
+        if (!known.TryGetValue(dev, out d))
         {
-            byte[] name = DeviceInfo(dev, 0x20000007, 2);
+            byte[] name = DeviceInfo(dev, 0x20000007, 2), id = new byte[32];
             // "IG_" = Xbox-type controller, whose button order is known.
             bool xbox = name != null && Encoding.Unicode.GetString(name).IndexOf("IG_", StringComparison.OrdinalIgnoreCase) >= 0;
-            known[dev] = prep = xbox ? DeviceInfo(dev, 0x20000005, 1) : null;
+            uint n = 32; id[0] = 32;
+            GetRawInputDeviceInfoW(dev, 0x2000000B, id, ref n);
+            int vendor = BitConverter.ToInt32(id, 8), product = BitConverter.ToInt32(id, 12);
+            d = new Device { Prep = DeviceInfo(dev, 0x20000005, 1), Kind = KindOf(vendor, product, xbox) };
+            lock (gate) known[dev] = d;
+            Store.Log("Controller found: " + vendor.ToString("X4") + ":" + product.ToString("X4") + ", read as " + d.Kind + ".");
         }
-        if (prep == null) return;
+        if (d.Prep == null) return;
         int len = BitConverter.ToInt32(b, 24), count = BitConverter.ToInt32(b, 28);
-        for (int i = 0; i < count; i++)
+        for (int i = 0; i < count && len > 0; i++)
         {
             byte[] report = new byte[len]; Buffer.BlockCopy(b, 32 + i * len, report, 0, len);
-            ushort[] u = new ushort[32]; uint n = 32;
-            if (HidP_GetUsages(0, 9, 0, u, ref n, prep, report, (uint)len) != 0x110000) continue;
+            ulong m;
+            if (!Special(d.Kind, report, out m))
+            {
+                ushort[] u = new ushort[64]; uint n = 64;
+                if (HidP_GetUsages(0, 9, 0, u, ref n, d.Prep, report, (uint)len) != 0x110000) continue;
+                m = FromUsages(d.Kind, u, (int)n);
+            }
             RawReports++;
-            down[dev] = Array.IndexOf(u, (ushort)7, 0, (int)n) >= 0 && Array.IndexOf(u, (ushort)8, 0, (int)n) >= 0; // 7 = View, 8 = Menu
+            lock (gate) down[dev] = m;
         }
-        bool any = false;
-        foreach (bool v in down.Values) any |= v;
-        rawCombo = any;
     }
 
-    public static bool Pressed(int mask) { int i; return (Buttons(out i) & mask) == mask; }
+    public static bool Pressed(ulong mask) { return (Held() & mask) == mask; }
 
     static void Buzz(int i)
     {
+        if (Array.IndexOf(connected, true) < 0) { System.Media.SystemSounds.Asterisk.Play(); return; } // only Xbox-type controllers vibrate here
         Rumble r = new Rumble { Low = 30000, High = 30000 };
         XInputSetState(i, ref r); Thread.Sleep(250);
         r.Low = r.High = 0; XInputSetState(i, ref r);
@@ -1156,35 +1260,37 @@ static class Pad
     {
         Thread t = new Thread(delegate()
         {
-            DateTime since = DateTime.MaxValue; bool fired = false, covered = false;
+            DateTime since = DateTime.MaxValue; bool fired = false, covered = false, release = false;
             while (true)
             {
                 Thread.Sleep(100);
                 try
                 {
                     int i = -1;
-                    if (Store.Pad) Buttons(out i);
-                    bool xinput = i >= 0, raw = Store.Pad && rawCombo;
+                    ulong combo = Store.Combo;
+                    if (Choosing) { release = true; since = DateTime.MaxValue; continue; }
+                    if (Store.Pad) Buttons(combo, out i);
+                    bool xinput = i >= 0, raw = Store.Pad && RawHas(combo);
                     if (raw && !xinput) i = Math.Max(0, Array.IndexOf(connected, true));
                     if (i < 0)
                     {
                         if (covered && !fired) cover(false); // released too early: nothing changes
-                        since = DateTime.MaxValue; fired = covered = false;
+                        since = DateTime.MaxValue; fired = covered = release = false;
                         continue;
                     }
-                    if (!ready()) fired = true; // during a switch, the buttons must be released first
+                    if (!ready() || release) fired = true; // during a switch, the buttons must be released first
                     if (since == DateTime.MaxValue) since = DateTime.Now;
                     if (!fired && !covered && tvOn() && (DateTime.Now - since).TotalMilliseconds >= 200) { covered = true; cover(true); }
                     if (fired || (DateTime.Now - since).TotalSeconds < 2) continue;
                     fired = true;
                     if (!tvOn() && SteamApp.GameRunning()) continue; // do not interrupt a game running on the monitor
-                    Store.Log("View + Menu held (XInput=" + xinput + ", raw=" + raw + ").");
+                    Store.Log(Name(combo, false) + " held (XInput=" + xinput + ", raw=" + raw + ").");
                     Buzz(i);
                     // The vibration says "let go": switching during the press would leave keys stuck in Steam.
                     for (int w = 0; w < 15; w++)
                     {
-                        int still; Buttons(out still);
-                        if (still < 0 && (xinput || !rawCombo)) break; // the direct reading can miss the release
+                        int still; Buttons(combo, out still);
+                        if (still < 0 && (xinput || !RawHas(combo))) break; // the direct reading can miss the release
                         Thread.Sleep(100);
                     }
                     Thread.Sleep(300);
@@ -1641,6 +1747,61 @@ class CountdownForm : Form
     void Tick() { text.Text = L.T("TV detected. Play on the TV?\nThis closes in ", "Télé détectée. Jouer sur la télé ?\nCette question se ferme dans ") + left + " s"; }
 }
 
+// Choosing the buttons to hold: hold them for a second, then save.
+class ComboForm : Form
+{
+    public ulong Chosen = Store.Combo;
+    ulong last;
+    DateTime since, quiet;
+    readonly Label current = new Label();
+    readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer();
+
+    public ComboForm()
+    {
+        SuspendLayout();
+        AutoScaleDimensions = new SizeF(96, 96); AutoScaleMode = AutoScaleMode.Dpi;
+        Text = "TV Gaming"; ClientSize = new Size(460, 270);
+        FormBorderStyle = FormBorderStyle.FixedDialog; MaximizeBox = MinimizeBox = false; ShowInTaskbar = false;
+        StartPosition = FormStartPosition.CenterParent;
+        BackColor = Theme.Back; ForeColor = Theme.Text; Font = new Font("Segoe UI", 10);
+        Label how = new Label(), note = new Label();
+        how.Text = L.T("Hold two buttons or more on the controller for one second.", "Tiens au moins deux boutons de la manette pendant une seconde."); how.SetBounds(20, 16, 420, 26);
+        current.SetBounds(20, 48, 420, 70); current.TextAlign = ContentAlignment.MiddleCenter; current.Font = new Font("Segoe UI Semibold", 15); current.BackColor = Theme.Panel;
+        note.Text = L.T("Triggers, the D-pad and the Xbox button cannot be used. Avoid buttons your games ask you to hold together.\nPlayStation: Create or Share = View, Options = Menu.",
+            "Les gâchettes, la croix et le bouton Xbox ne peuvent pas servir. Évite des boutons que tes jeux demandent de tenir ensemble.\nPlayStation : Create ou Share = Affichage, Options = Menu."); note.ForeColor = Theme.Dim; note.SetBounds(20, 128, 420, 74);
+        Button ok = Theme.Button(L.T("Save", "Enregistrer"), true), reset = Theme.Button(L.T("Default", "Par défaut"), false), no = Theme.Button(L.T("Cancel", "Annuler"), false);
+        ok.SetBounds(20, 214, 133, 38); reset.SetBounds(163, 214, 133, 38); no.SetBounds(306, 214, 134, 38);
+        ok.DialogResult = DialogResult.OK; no.DialogResult = DialogResult.Cancel;
+        reset.Click += delegate { Chosen = Pad.Default; Display(0); };
+        Controls.AddRange(new Control[] { how, current, note, ok, reset, no });
+        ActiveControl = no;
+        ResumeLayout(false);
+        Display(0);
+        timer.Interval = 50;
+        timer.Tick += delegate { Observe(Pad.Held(), DateTime.Now); };
+        timer.Start();
+        FormClosed += delegate { timer.Dispose(); };
+    }
+
+    public void Observe(ulong held, DateTime now)
+    {
+        if (held != 0) quiet = now.AddMilliseconds(700);
+        if (held != last) { last = held; since = now; }
+        else if (Pad.Count(held) >= 2 && (now - since).TotalMilliseconds >= 1000) Chosen = held;
+        Display(held);
+    }
+
+    void Display(ulong held)
+    {
+        string t = Pad.Name(held != 0 ? held : Chosen, L.French);
+        if (current.Text != t) current.Text = t;
+        current.ForeColor = held == 0 || held == Chosen ? Theme.Good : Theme.Text;
+    }
+
+    // At the desktop, Steam turns controller buttons into keys: they must not press the buttons of this window.
+    protected override bool ProcessCmdKey(ref Message m, Keys k) { return DateTime.Now < quiet || base.ProcessCmdKey(ref m, k); }
+}
+
 // Covers the TV while going back: hides the menu Steam opens with the Menu button.
 class CurtainForm : Form
 {
@@ -1670,7 +1831,7 @@ class CurtainForm : Form
 
 class Confirm120Form : Form
 {
-    int ticks = 150; // 15 secondes
+    int ticks = 150; // 15 seconds
     bool released;
     readonly Label text = new Label();
     readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer();
@@ -1732,12 +1893,12 @@ class MainForm : Form
     public readonly ComboBox language = new ComboBox();
     readonly ToolStripMenuItem trayOpen = new ToolStripMenuItem(), trayQuit = new ToolStripMenuItem();
     readonly ComboBox tvList = new ComboBox();
-    readonly Button action, gameList;
+    readonly Button action, gameList, comboButton;
     readonly CheckBox tvOnly = new CheckBox(), hz = new CheckBox(), pad = new CheckBox(), auto = new CheckBox(), startup = new CheckBox(), games = new CheckBox();
     readonly ToolStripMenuItem trayAction = new ToolStripMenuItem();
     readonly System.Windows.Forms.Timer debounce = new System.Windows.Forms.Timer();
     readonly System.Windows.Forms.Timer watch = new System.Windows.Forms.Timer();
-    bool tipShown, tvPresent, quitting, allowShow, loading, asking;
+    bool tipShown, tvPresent, quitting, allowShow, loading, asking, choosing;
     DateTime quietUntil = DateTime.MinValue, guardUntil = DateTime.MinValue;
 
     [DllImport("user32.dll")] static extern IntPtr RegisterPowerSettingNotification(IntPtr h, ref Guid g, int flags);
@@ -1765,7 +1926,8 @@ class MainForm : Form
 
         tvOnly.SetBounds(24, 226, 392, 28);
         hz.SetBounds(24, 254, 392, 28);
-        pad.SetBounds(24, 282, 392, 28);
+        pad.SetBounds(24, 282, 270, 28);
+        comboButton = Theme.Button("", false); comboButton.Font = Font; comboButton.SetBounds(296, 282, 120, 28);
         auto.SetBounds(24, 310, 392, 28);
         startup.SetBounds(24, 338, 392, 28);
         games.SetBounds(24, 366, 270, 28);
@@ -1776,7 +1938,7 @@ class MainForm : Form
         language.Items.AddRange(new object[] { "English", "Français" });
 
         help.ForeColor = Theme.Dim; help.SetBounds(24, 444, 392, 116);
-        Controls.AddRange(new Control[] { l, tvList, tvState, action, status, tvOnly, hz, pad, auto, startup, games, gameList, langLabel, language, help });
+        Controls.AddRange(new Control[] { l, tvList, tvState, action, status, tvOnly, hz, pad, comboButton, auto, startup, games, gameList, langLabel, language, help });
         ResumeLayout(false);
 
         loading = true;
@@ -1792,7 +1954,8 @@ class MainForm : Form
         };
         tvOnly.CheckedChanged += delegate { if (!loading) { Store.TvOnly = tvOnly.Checked; Store.Save(); } };
         hz.CheckedChanged += delegate { if (!loading) { Store.Hz120 = hz.Checked; Store.Hz120Ok = false; Store.Save(); } };
-        pad.CheckedChanged += delegate { if (!loading) { Store.Pad = pad.Checked; Store.Save(); } };
+        pad.CheckedChanged += delegate { if (!loading) { Store.Pad = pad.Checked; Store.Save(); UpdateButtons(); } };
+        comboButton.Click += delegate { ChooseCombo(); };
         auto.CheckedChanged += delegate { if (!loading) { Store.AutoTv = auto.Checked; Store.Save(); } };
         games.CheckedChanged += delegate { if (!loading) { Store.Games = games.Checked; Store.Save(); } };
         gameList.Click += delegate
@@ -1896,14 +2059,15 @@ class MainForm : Form
         tvLabel.Text = L.T("TV", "Télé");
         tvOnly.Text = L.T("Turn off the monitor while playing", "Éteindre le moniteur pendant le jeu");
         hz.Text = L.T("120 Hz (if the TV supports it)", "120 Hz (si la télé le permet)");
-        pad.Text = L.T("Start with the controller (hold View + Menu 2 s)", "Lancer à la manette (tenir Affichage + Menu 2 s)");
+        pad.Text = L.T("Start with the controller", "Lancer à la manette");
+        comboButton.Text = L.T("Buttons…", "Boutons…");
         auto.Text = L.T("Ask to start when the TV turns on", "Proposer de lancer quand la télé s'allume");
         startup.Text = L.T("Start with Windows", "Démarrer avec Windows");
         games.Text = L.T("Set the resolution of listed games", "Régler la résolution des jeux listés");
         gameList.Text = L.T("Edit list…", "Modifier…");
         langLabel.Text = L.T("Language", "Langue");
-        help.Text = L.T("To go back to the monitor:\n•  hold View + Menu 2 s on the controller\n•  or exit Big Picture from its menu\n•  or press Ctrl+Alt+F10\n•  or reopen this window",
-            "Pour revenir au moniteur :\n•  tiens Affichage + Menu 2 s sur la manette\n•  ou quitte Big Picture depuis son menu\n•  ou appuie sur Ctrl+Alt+F10\n•  ou rouvre cette fenêtre");
+        help.Text = L.T("To go back to the monitor:\n•  hold " + Pad.Name(Store.Combo, false) + " 2 s on the controller\n•  or exit Big Picture from its menu\n•  or press Ctrl+Alt+F10\n•  or reopen this window",
+            "Pour revenir au moniteur :\n•  tiens " + Pad.Name(Store.Combo, true) + " 2 s sur la manette\n•  ou quitte Big Picture depuis son menu\n•  ou appuie sur Ctrl+Alt+F10\n•  ou rouvre cette fenêtre");
         trayOpen.Text = L.T("Open TV Gaming", "Ouvrir TV Gaming"); trayQuit.Text = L.T("Quit", "Quitter");
         UpdateButtons();
     }
@@ -1916,6 +2080,7 @@ class MainForm : Form
         action.Enabled = trayAction.Enabled = !mode.Busy && (mode.On || tvPresent);
         action.BackColor = action.Enabled ? Theme.Accent : Theme.Panel;
         tvList.Enabled = tvOnly.Enabled = hz.Enabled = !mode.On && !mode.Busy;
+        comboButton.Enabled = pad.Checked && !mode.On && !mode.Busy;
     }
 
     void RefreshTv(bool canLaunch)
@@ -1941,7 +2106,7 @@ class MainForm : Form
         tvState.ForeColor = tvPresent ? Theme.Good : Theme.Bad;
         UpdateButtons();
 
-        if (canLaunch && tvPresent && !before && auto.Checked && !asking && !mode.On && !mode.Busy && DateTime.Now > quietUntil)
+        if (canLaunch && tvPresent && !before && auto.Checked && !asking && !choosing && !mode.On && !mode.Busy && DateTime.Now > quietUntil)
         {
             asking = true;
             try
@@ -1958,12 +2123,30 @@ class MainForm : Form
         }
     }
 
+    void ChooseCombo()
+    {
+        if (mode.On || mode.Busy || asking || choosing) return;
+        choosing = Pad.Choosing = true;
+        Keyboard.StartGuard(); // Steam can send Alt+Tab for some buttons
+        try
+        {
+            using (ComboForm f = new ComboForm())
+                if (f.ShowDialog(this) == DialogResult.OK && f.Chosen != Store.Combo)
+                {
+                    Store.Combo = f.Chosen; Store.Save();
+                    Store.Log("Controller combination: " + Pad.Name(f.Chosen, false) + ".");
+                }
+        }
+        finally { Keyboard.StopGuard(); choosing = Pad.Choosing = false; }
+        ApplyLanguage();
+    }
+
     void StartTv() { mode.Start(Store.Tv, Store.TvOnly); }
 
     // The log says what triggered every switch.
     void Toggle(string from)
     {
-        if (mode.Busy) return;
+        if (mode.Busy || choosing) return;
         Store.Log((mode.On ? "Back to the desktop from the " : "Start asked from the ") + from + ".");
         if (question != null) question.DialogResult = DialogResult.Cancel;
         if (mode.On) mode.Stop();
@@ -2006,6 +2189,7 @@ class MainForm : Form
     protected override void WndProc(ref Message m)
     {
         if (m.Msg == 0x312) Toggle("hotkey");                                        // WM_HOTKEY
+        else if (m.Msg == 0xFE) Pad.OnDeviceChange(m.WParam, m.LParam); // WM_INPUT_DEVICE_CHANGE
         else if (m.Msg == 0xFF) { try { Pad.OnRaw(m.LParam); } catch (Exception e) { Store.Log("Controller: " + e.Message); } } // WM_INPUT
         else if (m.Msg == 0x7E || m.Msg == 0x219) { debounce.Stop(); debounce.Start(); } // screen / device changed
         else if (m.Msg == 0x218 && (int)m.WParam == 0x8013) OnDisplayPower(Marshal.ReadInt32(m.LParam, 20)); // WM_POWERBROADCAST
